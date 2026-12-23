@@ -26,7 +26,6 @@ import {
   DEADMAN_CRON,
   DEADMAN_DELETE_SQL,
   DEADMAN_REMINDER_MS,
-  DEADMAN_SEND_TIMEOUT_MS,
   DEADMAN_SOURCES_SQL,
   DEADMAN_UPSERT_SQL,
   NTFY_PUBLISH_URL,
@@ -40,7 +39,7 @@ import {
 
 // No @types/node in this repo (and no new dependency for a dev script): declare
 // the globals used and type the one Node module loaded.
-declare const process: { exitCode: number | undefined };
+declare const process: { exitCode: number | undefined; env: Record<string, string | undefined> };
 declare global {
   interface ImportMeta {
     url: string;
@@ -483,6 +482,9 @@ function ntfyRequests(requests: readonly { url: string }[]): number {
 
 async function main(): Promise<void> {
   console.log("Setting up a local in-memory D1 (migrations + seed-demo.sql) and the built Worker…");
+  // Keep Miniflare's startup offline: without this it fetches request metadata
+  // from https://workers.cloudflare.com/cf.json on a cold cache.
+  process.env.CLOUDFLARE_CF_FETCH_ENABLED = "false";
   const bundle = await loadBundle();
   const proxy = await getPlatformProxy<{ DB: D1Database; CACHE: KVNamespace; APP_ORIGIN: string }>({
     configPath: decodeURIComponent(new URL("wrangler.toml", apiDir).pathname),
@@ -637,6 +639,23 @@ async function runScenarios(
     }
   });
 
+  await scenario("AC2: freshness is judged at the D1 read, not after earlier publishes", async () => {
+    const h = harness();
+    // At the read: src-1 is 20 min old (offline), src-2 is 14 min 55 s old (not yet offline).
+    h.d1.sources = [src("src-1", T0 - 5 * MIN), src("src-2", T0 + 5 * 1000)];
+    h.sendTakesMs = 10_000; // src-1's publish takes 10 s, so src-2 is 15 min 5 s old after it
+    const r = await runAt(h, T0 + 15 * MIN);
+    check(
+      r.attempts.length === 1 && r.attempts[0]?.message.startsWith("Homelab was last seen 20 minutes ago") === true,
+      `only src-1 alerts (${r.attempts.length} request(s))`,
+    );
+    check(deepEqual(r.writes, ["upsert src-1"]), `no state for src-2 ${JSON.stringify(r.writes)}`);
+    check(
+      deepEqual(state(h, "src-1"), { staleLastSeenAt: T0 - 5 * MIN, lastSentAt: T0 + 15 * MIN + 10_000 }),
+      `src-1's lastSentAt is its own send completion time ${JSON.stringify(state(h, "src-1"))}`,
+    );
+  });
+
   // ── AC3 ────────────────────────────────────────────────────────────────────
   await scenario("AC3: reminders wait for the hourly check and runs in between write no state", async () => {
     const h = harness();
@@ -784,8 +803,20 @@ async function runScenarios(
         for (let i = 0; i < 100 && h.attempts.length === 0; i++) await tick();
         await tick();
         const timer = h.timers.find((t) => !t.cancelled);
-        check(timer?.ms === DEADMAN_SEND_TIMEOUT_MS, `${k.reply}: the request has a ${DEADMAN_SEND_TIMEOUT_MS} ms timeout`);
+        check(timer?.ms === 10_000, `${k.reply}: the request has a 10_000 ms timeout (${timer?.ms})`);
         timer?.fn();
+        // Watchdog: if the abort never settles the request, fail after 3 s of
+        // real time instead of hanging the suite, and move on so teardown runs.
+        let watchdog: ReturnType<typeof setTimeout> | undefined;
+        const outcome = await Promise.race([
+          pending.then(() => "settled" as const),
+          new Promise<"stuck">((resolve) => {
+            watchdog = setTimeout(() => resolve("stuck"), 3000);
+          }),
+        ]);
+        if (watchdog !== undefined) clearTimeout(watchdog);
+        check(outcome === "settled", `${k.reply}: the aborted request settles (3 s watchdog)`);
+        if (outcome === "stuck") continue;
       }
       await pending;
       const line = `error [deadman] "Lab offline" for source src-1 not sent (${k.reason}); retried next run if still due`;

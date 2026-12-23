@@ -170,7 +170,7 @@ export interface DeadmanLog {
 export interface DeadmanDeps {
   db: DeadmanD1;
   fetch: DeadmanFetch;
-  /** The real clock, in ms epoch: read when a source is evaluated and after each send. */
+  /** The real clock, in ms epoch: read once right after the D1 read, and after each send. */
   now: () => number;
   /** Run `fn` after `ms`; returns a cancel function. */
   schedule: (fn: () => void, ms: number) => () => void;
@@ -342,6 +342,7 @@ async function evaluateSource(
   log: DeadmanLog,
   secrets: { topic: string; token: string },
   source: SourceRow,
+  now: number,
 ): Promise<void> {
   let state: AlertState | null = null;
   if (source.state !== null) {
@@ -352,7 +353,6 @@ async function evaluateSource(
     }
   }
 
-  const now = deps.now();
   if (labFreshness(source.lastSeenAt, now) === "offline") {
     if (state !== null && now - state.lastSentAt < DEADMAN_REMINDER_MS) return;
     const message = offlineMessage(state === null ? "first" : "reminder", source, now);
@@ -414,6 +414,11 @@ async function runCheck(deps: DeadmanDeps): Promise<void> {
     );
   }
 
+  // Every source is judged against the clock at the read, not after earlier
+  // publishes: a heartbeat that lands mid-run can't make a later source look
+  // older than it was when its row was read. Each send still records its own
+  // completion time as `lastSentAt`.
+  const readAt = deps.now();
   for (const raw of rows.slice(0, DEADMAN_SOURCE_LIMIT)) {
     const source = parseSourceRow(raw);
     if (source === null) {
@@ -421,7 +426,7 @@ async function runCheck(deps: DeadmanDeps): Promise<void> {
       continue;
     }
     try {
-      await evaluateSource(deps, log, { topic, token }, source);
+      await evaluateSource(deps, log, { topic, token }, source, readAt);
     } catch (err) {
       log.error(`[deadman] check failed for source ${source.id} (${errorName(err)})`);
     }

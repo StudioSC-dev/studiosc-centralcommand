@@ -16,9 +16,11 @@
  *   read in the run's one query and written only when a message was sent or the
  *   state is cleared. D1, not KV: KV reads are eventually consistent, and a
  *   stale read would repeat an alert.
- * - **Capacity** is 10 eligible sources, so one run makes at most 10 outgoing
- *   requests (Workers Free allows 50) and the daily ntfy.sh and D1 write
- *   budgets hold through a long outage.
+ * - **Capacity** is 10 eligible sources, which keeps a run within the Workers
+ *   Free plan's 50 outgoing requests (at most 10 here), and the D1 writes stay
+ *   small. Ten sources offline all day can exceed anonymous ntfy.sh's 250
+ *   messages a day (an accepted limit): a 429 is a failed send and is retried,
+ *   and `DEADMAN_NTFY_TOKEN` lifts the limit.
  * - **Failure is retried by doing nothing.** A failed send writes no state, so
  *   the next run re-evaluates the source against its heartbeat and sends again
  *   only if the message is still due.

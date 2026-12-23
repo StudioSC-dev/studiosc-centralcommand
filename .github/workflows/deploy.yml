@@ -54,7 +54,9 @@ jobs:
   # Quality gate. Runs once if anything deployable changed. `pnpm build` runs
   # first because it generates apps/web/src/routeTree.gen.ts, which typecheck
   # depends on. `pnpm lint` is currently a no-op (no eslint config yet) and
-  # becomes a real gate automatically once one is added.
+  # becomes a real gate automatically once one is added. The dead-man check
+  # runs last: it loads the Worker bundle `pnpm build` wrote to apps/api/dist,
+  # and runs against a local in-memory D1 (no Cloudflare account access).
   # ---------------------------------------------------------------------------
   verify:
     name: Typecheck, lint & build
@@ -72,6 +74,7 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm lint
+      - run: pnpm --filter @central-command/api check:deadman
 
   # ---------------------------------------------------------------------------
   # Deploy the API Worker. Applies pending D1 migrations against the remote

@@ -12,6 +12,8 @@ import { runLinearRefresh } from "./workers/linear-cron";
 import { runSlackRefresh } from "./workers/slack-cron";
 import { runTrelloRefresh } from "./workers/trello-cron";
 import { runTasksSync } from "./workers/tasks-cron";
+import { dispatchCron, runDeadmanCheck } from "./workers/deadman-cron";
+import { DEMO_USER_ID } from "./demo/constants";
 
 import { authPublic, authGuarded } from "./routes/auth";
 import { settings } from "./routes/settings";
@@ -110,13 +112,24 @@ app.route("/api", api);
 
 export default {
   fetch: app.fetch,
-  async scheduled(_controller: ScheduledController, env: Bindings, ctx: ExecutionContext) {
-    ctx.waitUntil(runRiotRefresh(env));
-    ctx.waitUntil(runCalendarRenewal(env));
-    ctx.waitUntil(runNotificationPrune(env));
-    ctx.waitUntil(runLinearRefresh(env));
-    ctx.waitUntil(runSlackRefresh(env));
-    ctx.waitUntil(runTrelloRefresh(env));
-    ctx.waitUntil(runTasksSync(env));
+  // Each cron string runs only its own jobs (CRON_SCHEDULE in deadman-cron.ts):
+  // the two daily crons run the refresh jobs, the 5-minute cron runs only the
+  // dead-man check, and an unknown cron is logged and runs nothing.
+  async scheduled(controller: ScheduledController, env: Bindings, ctx: ExecutionContext) {
+    dispatchCron(
+      controller.cron,
+      {
+        riotRefresh: () => runRiotRefresh(env),
+        calendarRenewal: () => runCalendarRenewal(env),
+        notificationPrune: () => runNotificationPrune(env),
+        linearRefresh: () => runLinearRefresh(env),
+        slackRefresh: () => runSlackRefresh(env),
+        trelloRefresh: () => runTrelloRefresh(env),
+        tasksSync: () => runTasksSync(env),
+        deadmanCheck: () => runDeadmanCheck(env, DEMO_USER_ID),
+      },
+      (promise) => ctx.waitUntil(promise),
+      (line) => console.warn(line),
+    );
   },
 } satisfies ExportedHandler<Bindings>;

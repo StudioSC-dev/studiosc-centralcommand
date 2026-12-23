@@ -51,10 +51,13 @@ id = "371f6b05b8f74a369d4053ed0b50345e"
 [vars]
 APP_ORIGIN = "https://centralcommand.studiosc.dev"
 
-# Scheduled jobs. Each tick runs BOTH the Riot refresh and the Google Calendar
-# push-channel renewal (channels expire ≤7 days; renewed within 24h of expiry,
-# so twice daily is ample). Cron Triggers fire in UTC only — the Riot "8am/8pm
-# local" rule from CLAUDE.md is enforced per-user in code. These two UTC times
-# are a placeholder cadence; tighten once a timezone strategy is wired up.
+# Scheduled jobs. The handler dispatches on the cron string (CRON_SCHEDULE in
+# src/workers/deadman-cron.ts). Each daily tick runs the refresh jobs, among
+# them the Riot refresh and the Google Calendar push-channel renewal (channels
+# expire ≤7 days; renewed within 24h of expiry, so twice daily is ample). Cron
+# Triggers fire in UTC only — the Riot "8am/8pm local" rule from CLAUDE.md is
+# enforced per-user in code. These two UTC times are a placeholder cadence;
+# tighten once a timezone strategy is wired up. The 5-minute tick runs only the
+# homelab dead-man check (secret DEADMAN_NTFY_TOPIC; unset = no alerts).
 [triggers]
-crons = ["0 8 * * *", "0 20 * * *"]
+crons = ["0 8 * * *", "0 20 * * *", "*/5 * * * *"]

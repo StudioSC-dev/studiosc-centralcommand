@@ -563,6 +563,19 @@ export const labSnapshots = sqliteTable("lab_snapshots", {
   agentVersion: text("agent_version"),
 });
 
+// Dead-man alert state (Phase 3, D8/D14). A row exists only while a source has
+// an alert outstanding: upserted when an offline alert or reminder is sent,
+// deleted when the recovery is sent. D1 rather than KV because the check must
+// read back exactly what the previous run wrote. `state` is JSON
+// `{staleLastSeenAt, lastSentAt}` (ms epoch). Cascades with its source.
+export const labAlertStates = sqliteTable("lab_alert_states", {
+  sourceId: text("source_id")
+    .primaryKey()
+    .references(() => labSources.id, { onDelete: "cascade" }),
+  state: text("state").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
 // ─── Push ingest credentials (../../integrations/trailhead-inbox.md D7) ──────
 // Trailhead's first row and, for now, only row. `lab_sources` is deliberately
 // NOT generalised onto this table (see the schema comment above) — this is the

@@ -58,6 +58,7 @@ APP_ORIGIN = "https://centralcommand.studiosc.dev"
 # Triggers fire in UTC only — the Riot "8am/8pm local" rule from CLAUDE.md is
 # enforced per-user in code. These two UTC times are a placeholder cadence;
 # tighten once a timezone strategy is wired up. The 5-minute tick runs only the
-# homelab dead-man check (secret DEADMAN_NTFY_TOPIC; unset = no alerts).
+# homelab dead-man check (secret DEADMAN_NTFY_TOPIC, unset = no alerts; optional
+# secret DEADMAN_NTFY_TOKEN, an ntfy.sh access token).
 [triggers]
 crons = ["0 8 * * *", "0 20 * * *", "*/5 * * * *"]

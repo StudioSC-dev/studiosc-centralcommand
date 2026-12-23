@@ -7,30 +7,36 @@
  * so. This check runs outside the home: every 5 minutes it reads each source's
  * `last_seen_at` from D1 and, through ntfy.sh (not the self-hosted ntfy, which
  * dies with the server), sends "Lab offline" once the source crosses the
- * offline band, "Lab still offline" every 60 minutes while it stays there, and
+ * offline band, "Lab still offline" hourly while it stays there, and
  * "Lab back online" once when it returns.
  *
  * - **Threshold** is `labFreshness` from `@central-command/types`, the same
  *   15-minute band the card shows, so the phone and the dashboard never disagree.
- * - **State** per source lives in KV (`CACHE`) under `deadman:v1:<source id>`,
- *   written only when a message was sent or the state is cleared. A run that
- *   sends nothing does no KV write.
+ * - **State** per source is a row in `lab_alert_states` (D1, migration 0034),
+ *   read in the run's one query and written only when a message was sent or the
+ *   state is cleared. D1, not KV: KV reads are eventually consistent, and a
+ *   stale read would repeat an alert.
+ * - **Capacity** is 10 eligible sources, so one run makes at most 10 outgoing
+ *   requests (Workers Free allows 50) and the daily ntfy.sh and D1 write
+ *   budgets hold through a long outage.
  * - **Failure is retried by doing nothing.** A failed send writes no state, so
  *   the next run re-evaluates the source against its heartbeat and sends again
  *   only if the message is still due.
  * - **The topic is a secret** (`DEADMAN_NTFY_TOPIC`; anyone who knows it can
- *   read and post). It never goes into a log line: errors are logged by name and
- *   category only, never by message (a fetch error can carry the URL), and every
- *   line is also scrubbed of the topic as a backstop.
+ *   read and post). It goes only in the JSON body of a POST to the fixed
+ *   `https://ntfy.sh/`, never in a URL, and never into a log line: errors are
+ *   logged by name and category only, never by message, and every line is also
+ *   scrubbed of the topic and the optional `DEADMAN_NTFY_TOKEN` as a backstop.
  *
  * DEPENDENCY-FREE ON PURPOSE. Like `services/gaming-queries.ts`, this module is
  * also loaded directly by Node (native type stripping) in
- * `scripts/check-deadman.ts`, which drives it with fake D1, KV, fetch and clock.
+ * `scripts/check-deadman.ts`, which drives it with fake D1, fetch and clock.
  * Node cannot follow the repo's extensionless relative imports, so the only
  * runtime import is `@central-command/types`, whose index has no imports. The
  * demo user id is passed in by the caller for the same reason.
  */
 import { labFreshness } from "@central-command/types";
+
 
 // ─── Cron dispatch ───────────────────────────────────────────────────────────
 
@@ -90,51 +96,63 @@ export function dispatchCron(
   return names;
 }
 
+
 // ─── Dead-man check ──────────────────────────────────────────────────────────
 
-/** Gap between "still offline" reminders, measured from the last sent message. */
-export const DEADMAN_REMINDER_MS = 60 * 60 * 1000;
+/**
+ * A reminder is due at the first check at least this long after the last
+ * successful send. With on-time 5-minute checks that is the hourly tick; the 3
+ * minutes of slack mean a run or send up to 3 minutes late doesn't push the
+ * reminder to the next tick, 65 minutes on.
+ */
+export const DEADMAN_REMINDER_MS = 57 * 60 * 1000;
 /** A send that has not answered by then is aborted and counts as failed. */
 export const DEADMAN_SEND_TIMEOUT_MS = 10_000;
 /** Most sources one run evaluates. One more row is read to detect overflow. */
-export const DEADMAN_SOURCE_LIMIT = 100;
-/** KV key prefix for per-source alert state. */
-export const DEADMAN_STATE_PREFIX = "deadman:v1:";
-
-const NTFY_BASE_URL = "https://ntfy.sh/";
+export const DEADMAN_SOURCE_LIMIT = 10;
+/** ntfy.sh's JSON publish endpoint. The topic travels in the body, never here. */
+export const NTFY_PUBLISH_URL = "https://ntfy.sh/";
 
 /**
- * The run's only D1 statement: one bounded read, joined to the owner's
- * timezone. Null heartbeats (never pushed) and the demo user are excluded
- * before the LIMIT, so neither can crowd out a real source. LEFT JOIN because a
- * user with no settings row still gets alerts (in UTC). Bound: the demo user id.
+ * The run's only read: one bounded query, joined to the owner's timezone and the
+ * source's alert state. Null heartbeats (never pushed) and the demo user are
+ * excluded before the LIMIT, so neither can crowd out a real source. LEFT JOINs
+ * because a user with no settings row still gets alerts (in UTC) and a source
+ * with no alert outstanding has no state row. Bound: the demo user id.
  */
 export const DEADMAN_SOURCES_SQL =
-  "SELECT s.id AS id, s.label AS label, s.last_seen_at AS last_seen_at, us.timezone AS timezone " +
+  "SELECT s.id AS id, s.label AS label, s.last_seen_at AS last_seen_at, " +
+  "us.timezone AS timezone, a.state AS state " +
   "FROM lab_sources AS s " +
   "LEFT JOIN user_settings AS us ON us.user_id = s.user_id " +
+  "LEFT JOIN lab_alert_states AS a ON a.source_id = s.id " +
   "WHERE s.last_seen_at IS NOT NULL AND s.user_id <> ? " +
   "ORDER BY s.id " +
   `LIMIT ${DEADMAN_SOURCE_LIMIT + 1}`;
 
+/** Record an alert or reminder. Bound: source id, state JSON, sent at. */
+export const DEADMAN_UPSERT_SQL =
+  "INSERT INTO lab_alert_states (source_id, state, updated_at) VALUES (?, ?, ?) " +
+  "ON CONFLICT (source_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at";
+
+/** Clear a source's alert after the recovery message. Bound: source id. */
+export const DEADMAN_DELETE_SQL = "DELETE FROM lab_alert_states WHERE source_id = ?";
+
 /** Minimal structural D1 surface (satisfied by the Workers `D1Database`). */
 export interface DeadmanD1 {
   prepare(query: string): {
-    bind(...values: unknown[]): { all(): Promise<{ results: unknown[] }> };
+    bind(...values: unknown[]): {
+      all(): Promise<{ results: unknown[] }>;
+      run(): Promise<unknown>;
+    };
   };
-}
-
-/** Minimal structural KV surface (satisfied by the Workers `KVNamespace`). */
-export interface DeadmanKV {
-  get(key: string): Promise<string | null>;
-  put(key: string, value: string): Promise<void>;
-  delete(key: string): Promise<void>;
 }
 
 export interface DeadmanRequestInit {
   method: "POST";
   headers: Record<string, string>;
   body: string;
+  redirect: "manual";
   signal: AbortSignal;
 }
 
@@ -151,14 +169,15 @@ export interface DeadmanLog {
 /** Everything the check touches, injected so the script can fake it. */
 export interface DeadmanDeps {
   db: DeadmanD1;
-  kv: DeadmanKV;
   fetch: DeadmanFetch;
-  /** The run's clock, in ms epoch. Read once per run. */
+  /** The real clock, in ms epoch: read when a source is evaluated and after each send. */
   now: () => number;
   /** Run `fn` after `ms`; returns a cancel function. */
   schedule: (fn: () => void, ms: number) => () => void;
   /** `DEADMAN_NTFY_TOPIC`. Unset or empty: the run logs one line and sends nothing. */
   topic: string | undefined;
+  /** `DEADMAN_NTFY_TOKEN`, optional. Set and non-empty: sent as `Authorization: Bearer`. */
+  token: string | undefined;
   /** Sources of this user never alert (the public demo's seeded lab). */
   demoUserId: string;
   log: DeadmanLog;
@@ -176,13 +195,15 @@ interface SourceRow {
   label: string;
   lastSeenAt: number;
   timezone: string | null;
+  /** The raw `lab_alert_states.state`, or null when no alert is outstanding. */
+  state: string | null;
 }
 
-/** What KV holds while a source has an alert outstanding. */
+/** What `lab_alert_states.state` holds while a source has an alert outstanding. */
 interface AlertState {
   /** The stale `last_seen_at` seen when the first offline alert was sent. */
   staleLastSeenAt: number;
-  /** When the last message (alert or reminder) was sent. */
+  /** When the last message (alert or reminder) was successfully sent. */
   lastSentAt: number;
 }
 
@@ -196,11 +217,14 @@ function parseSourceRow(raw: unknown): SourceRow | null {
   if (typeof row.id !== "string" || typeof row.label !== "string") return null;
   if (!isFiniteNumber(row.last_seen_at)) return null;
   const timezone = typeof row.timezone === "string" && row.timezone !== "" ? row.timezone : null;
-  return { id: row.id, label: row.label, lastSeenAt: row.last_seen_at, timezone };
+  // A non-string state (SQLite does not enforce the column type) is kept as
+  // text so it fails to decode below and the source is skipped, not re-alerted.
+  const state = row.state === null || row.state === undefined ? null : String(row.state);
+  return { id: row.id, label: row.label, lastSeenAt: row.last_seen_at, timezone, state };
 }
 
-function parseState(raw: string | null): AlertState | null {
-  if (raw === null) return null;
+/** Decode a state row; null when it is not valid JSON of the right shape. */
+function decodeState(raw: string): AlertState | null {
   try {
     const value: unknown = JSON.parse(raw);
     if (typeof value !== "object" || value === null) return null;
@@ -212,7 +236,7 @@ function parseState(raw: string | null): AlertState | null {
   }
 }
 
-/** An error's name only, never its message (which can carry the request URL). */
+/** An error's name only, never its message (which can carry request details). */
 function errorName(err: unknown): string {
   const name = err instanceof Error ? err.name : typeof err;
   return /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(name) ? name : "Error";
@@ -268,31 +292,40 @@ function recoveryMessage(source: SourceRow, state: AlertState): DeadmanMessage {
   };
 }
 
-/** Wrap a log so no line can carry the topic, whatever produced it. */
-function redacting(log: DeadmanLog, topic: string): DeadmanLog {
-  const scrub = (line: string): string => line.split(topic).join("[topic]");
+/** Wrap a log so no line can carry a secret, whatever produced it. */
+function redacting(log: DeadmanLog, secrets: readonly string[]): DeadmanLog {
+  const scrub = (line: string): string =>
+    secrets.reduce((text, secret) => text.split(secret).join("[redacted]"), line);
   return { info: (line) => log.info(scrub(line)), error: (line) => log.error(scrub(line)) };
 }
 
-/** POST one message to ntfy.sh. Never throws; a failure comes back as a reason. */
+/**
+ * Publish one message as JSON to ntfy.sh. Never throws; a failure comes back as
+ * a reason. Redirects are never followed (`redirect: "manual"`): a 3xx is a
+ * failure, so the body can't be forwarded elsewhere and a redirected GET can't
+ * pass for an accepted message.
+ */
 async function send(
   deps: DeadmanDeps,
   topic: string,
+  token: string,
   message: DeadmanMessage,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (token !== "") headers.Authorization = `Bearer ${token}`;
   const controller = new AbortController();
   const cancel = deps.schedule(() => controller.abort(), DEADMAN_SEND_TIMEOUT_MS);
   try {
-    const res = await deps.fetch(NTFY_BASE_URL + encodeURIComponent(topic), {
+    const res = await deps.fetch(NTFY_PUBLISH_URL, {
       method: "POST",
-      headers: {
-        Title: message.title,
-        Priority: String(message.priority),
-        "Content-Type": "text/plain; charset=utf-8",
-      },
-      body: message.body,
+      headers,
+      body: JSON.stringify({ topic, title: message.title, message: message.body, priority: message.priority }),
+      redirect: "manual",
       signal: controller.signal,
     });
+    if (res.status >= 300 && res.status < 400) {
+      return { ok: false, reason: `redirect HTTP ${res.status}, not followed` };
+    }
     return res.ok ? { ok: true } : { ok: false, reason: `HTTP ${res.status}` };
   } catch (err) {
     if (controller.signal.aborted) {
@@ -307,39 +340,35 @@ async function send(
 async function evaluateSource(
   deps: DeadmanDeps,
   log: DeadmanLog,
-  topic: string,
+  secrets: { topic: string; token: string },
   source: SourceRow,
-  now: number,
 ): Promise<void> {
-  const key = DEADMAN_STATE_PREFIX + source.id;
-
-  let rawState: string | null;
-  try {
-    rawState = await deps.kv.get(key);
-  } catch (err) {
-    log.error(`[deadman] state read failed for source ${source.id} (${errorName(err)}); skipped this run`);
-    return;
-  }
-  const state = parseState(rawState);
-  if (rawState !== null && state === null) {
-    log.error(`[deadman] state for source ${source.id} is unreadable; treated as no alert`);
+  let state: AlertState | null = null;
+  if (source.state !== null) {
+    state = decodeState(source.state);
+    if (state === null) {
+      log.error(`[deadman] alert state for source ${source.id} can't be decoded; skipped this run, row left as is`);
+      return;
+    }
   }
 
+  const now = deps.now();
   if (labFreshness(source.lastSeenAt, now) === "offline") {
     if (state !== null && now - state.lastSentAt < DEADMAN_REMINDER_MS) return;
     const message = offlineMessage(state === null ? "first" : "reminder", source, now);
-    const sent = await send(deps, topic, message);
+    const sent = await send(deps, secrets.topic, secrets.token, message);
     if (!sent.ok) {
       log.error(`[deadman] "${message.title}" for source ${source.id} not sent (${sent.reason}); retried next run if still due`);
       return;
     }
+    const sentAt = deps.now();
     log.info(`[deadman] sent "${message.title}" for source ${source.id}`);
     const next: AlertState = {
       staleLastSeenAt: state === null ? source.lastSeenAt : state.staleLastSeenAt,
-      lastSentAt: now,
+      lastSentAt: sentAt,
     };
     try {
-      await deps.kv.put(key, JSON.stringify(next));
+      await deps.db.prepare(DEADMAN_UPSERT_SQL).bind(source.id, JSON.stringify(next), sentAt).run();
     } catch (err) {
       log.error(`[deadman] state write failed for source ${source.id} (${errorName(err)}); a later run may repeat the message`);
     }
@@ -350,14 +379,14 @@ async function evaluateSource(
   // source that recovered before anything was sent produces no message.
   if (state === null) return;
   const message = recoveryMessage(source, state);
-  const sent = await send(deps, topic, message);
+  const sent = await send(deps, secrets.topic, secrets.token, message);
   if (!sent.ok) {
     log.error(`[deadman] "${message.title}" for source ${source.id} not sent (${sent.reason}); retried next run if still due`);
     return;
   }
   log.info(`[deadman] sent "${message.title}" for source ${source.id}`);
   try {
-    await deps.kv.delete(key);
+    await deps.db.prepare(DEADMAN_DELETE_SQL).bind(source.id).run();
   } catch (err) {
     log.error(`[deadman] state delete failed for source ${source.id} (${errorName(err)}); a later run may repeat the message`);
   }
@@ -369,7 +398,8 @@ async function runCheck(deps: DeadmanDeps): Promise<void> {
     deps.log.error("[deadman] DEADMAN_NTFY_TOPIC is not set; no alerts sent");
     return;
   }
-  const log = redacting(deps.log, topic);
+  const token = deps.token?.trim() ?? "";
+  const log = redacting(deps.log, token === "" ? [topic] : [topic, token]);
 
   let rows: unknown[];
   try {
@@ -384,7 +414,6 @@ async function runCheck(deps: DeadmanDeps): Promise<void> {
     );
   }
 
-  const now = deps.now();
   for (const raw of rows.slice(0, DEADMAN_SOURCE_LIMIT)) {
     const source = parseSourceRow(raw);
     if (source === null) {
@@ -392,7 +421,7 @@ async function runCheck(deps: DeadmanDeps): Promise<void> {
       continue;
     }
     try {
-      await evaluateSource(deps, log, topic, source, now);
+      await evaluateSource(deps, log, { topic, token }, source);
     } catch (err) {
       log.error(`[deadman] check failed for source ${source.id} (${errorName(err)})`);
     }
@@ -413,32 +442,29 @@ export async function checkDeadman(deps: DeadmanDeps): Promise<void> {
 }
 
 /**
- * The bindings the check reads. `DEADMAN_NTFY_TOPIC` is a Worker secret (set
- * with `wrangler secret put`), typed here rather than in `env.ts` so the check
- * keeps its whole contract in one file; the Worker's `Bindings` satisfies this.
+ * The bindings the check reads. `DEADMAN_NTFY_TOPIC` and the optional
+ * `DEADMAN_NTFY_TOKEN` are Worker secrets (set with `wrangler secret put`),
+ * typed here rather than in `env.ts` so the check keeps its whole contract in
+ * one file; the Worker's `Bindings` satisfies this.
  */
 export interface DeadmanEnv {
   DB: D1Database;
-  CACHE: KVNamespace;
   DEADMAN_NTFY_TOPIC?: string;
+  DEADMAN_NTFY_TOKEN?: string;
 }
 
-/**
- * The Worker entry point for the 5-minute cron. The clock is the trigger's
- * `scheduledTime`, which sits on the 5-minute grid, so "60 minutes since the
- * last message" is not thrown off by a run that starts a second late.
- */
-export function runDeadmanCheck(env: DeadmanEnv, demoUserId: string, scheduledTime: number): Promise<void> {
+/** The Worker entry point for the 5-minute cron. Uses the real clock throughout. */
+export function runDeadmanCheck(env: DeadmanEnv, demoUserId: string): Promise<void> {
   return checkDeadman({
     db: env.DB,
-    kv: env.CACHE,
     fetch: (url, init) => fetch(url, init),
-    now: () => scheduledTime,
+    now: () => Date.now(),
     schedule: (fn, ms) => {
       const handle = setTimeout(fn, ms);
       return () => clearTimeout(handle);
     },
     topic: env.DEADMAN_NTFY_TOPIC,
+    token: env.DEADMAN_NTFY_TOKEN,
     demoUserId,
     log: { info: (line) => console.log(line), error: (line) => console.error(line) },
   });

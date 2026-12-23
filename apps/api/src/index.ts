@@ -126,7 +126,7 @@ export default {
         slackRefresh: () => runSlackRefresh(env),
         trelloRefresh: () => runTrelloRefresh(env),
         tasksSync: () => runTasksSync(env),
-        deadmanCheck: () => runDeadmanCheck(env, DEMO_USER_ID, controller.scheduledTime),
+        deadmanCheck: () => runDeadmanCheck(env, DEMO_USER_ID),
       },
       (promise) => ctx.waitUntil(promise),
       (line) => console.warn(line),
